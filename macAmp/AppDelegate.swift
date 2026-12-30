@@ -5495,7 +5495,7 @@ private struct SettingsView: View {
                                 .foregroundColor(.secondary)
                                 .frame(width: 110, alignment: .leading)
                         }
-                        .tag(AudioOutputDeviceManager.systemDefaultSelectionID as AudioDeviceID?)
+                        .tag(AudioOutputDeviceManager.systemDefaultSelectionID)
 
                         ForEach(outputDevices.devices) { device in
                             HStack(spacing: 10) {
@@ -5506,7 +5506,7 @@ private struct SettingsView: View {
                                     .foregroundColor(.secondary)
                                     .frame(width: 110, alignment: .leading)
                             }
-                            .tag(device.id as AudioDeviceID?)
+                            .tag(device.id)
                         }
                     }
                     .listStyle(.inset)
