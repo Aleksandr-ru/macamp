@@ -203,7 +203,7 @@ private final class FFTWorkspace {
     }
 }
 
-private struct StreamingEqualizerSettings {
+struct StreamingEqualizerSettings {
     var version: UInt64 = 0
     var isEnabled = false
     var preamp = 0.0
@@ -214,7 +214,7 @@ private struct StreamingEqualizerSettings {
 /// AVAudioEngine graph, so its audio processing tap owns an equivalent bank
 /// of lightweight peaking filters. All storage is allocated in `prepare`;
 /// the real-time callback only updates coefficients and processes in place.
-private final class StreamingAudioTapContext {
+final class StreamingAudioTapContext {
     private struct Coefficients {
         var b0 = Float(1), b1 = Float(0), b2 = Float(0)
         var a1 = Float(0), a2 = Float(0)
@@ -233,7 +233,7 @@ private final class StreamingAudioTapContext {
     private var appliesEqualizer = false
     private var preampScale = Float(1)
 
-    init(controller: PlaybackController) {
+    init(controller: PlaybackController? = nil) {
         self.controller = controller
     }
 
@@ -787,6 +787,9 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     @Published var volume: Double = 0.8 {
         didSet {
             if !isApplyingStopFade { cancelStopFadeout() }
+            streamingEqualizerSettingsLock.lock()
+            dlnaVolume = Float(volume)
+            streamingEqualizerSettingsLock.unlock()
             playerNode.volume = Float(volume)
             streamingPlayer?.volume = Float(volume)
         }
@@ -822,6 +825,15 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     let equalizer = EqualizerController()
     let networkPreferences = NetworkPreferences()
     let outputDeviceManager = AudioOutputDeviceManager()
+    let dlnaDevices = DLNADevices()
+    private let dlnaPlayback = DLNAPlayback()
+    private var dlnaVolume: Float = 0.8
+    private var dlnaBookmark: Data?
+    private var dlnaMetadata = DLNATrackMetadata()
+    private var dlnaProxy: NetworkProxySnapshot?
+    private var dlnaGeneration: Int?
+    private var dlnaAnalysisGeneration: Int?
+    private var dlnaAnalysisEnabled = false
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let equalizerNode = AVAudioUnitEQ(numberOfBands: 10)
@@ -972,10 +984,12 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
             self?.handleOutputDeviceUnavailable(fallbackID: fallbackID)
         }
         applyOutputDevice(outputDeviceManager.selectedDeviceID)
+        dlnaPlayback.onEvent = { [weak self] event in self?.handleDLNAEvent(event) }
         equalizer.onChange = { [weak self] in self?.applyEqualizer() }
     }
 
     deinit {
+        dlnaPlayback.stop()
         timer?.invalidate()
         decodedHTTPStream?.cancel()
         if let streamingEndObserver { NotificationCenter.default.removeObserver(streamingEndObserver) }
@@ -995,6 +1009,16 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     func togglePlayback() { isPlaying ? pause() : play() }
 
     func play() {
+        if dlnaDevices.selectedID != nil {
+            if dlnaPlayback.isOpen, scopedURL?.isFileURL == true || dlnaProxy == networkPreferences.snapshot {
+                dlnaPlayback.play()
+            } else if let scopedURL {
+                open(scopedURL, bookmarkData: dlnaBookmark, displayTitle: preferredDisplayTitle, range: playbackRange, metadata: dlnaMetadata)
+            } else {
+                chooseTrack()
+            }
+            return
+        }
         // A paused URLSession retains the configuration from its creation.
         // Reopen it if the user changed the proxy before pressing Play.
         if let url = httpPlaybackURL,
@@ -1028,7 +1052,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
             // Stop releases a network AVPlayer completely so its decoder and
             // buffering work cannot delay input. Re-open the retained URL on
             // the next Play rather than showing a file picker.
-            if let scopedURL { open(scopedURL, displayTitle: preferredDisplayTitle, range: playbackRange) } else { chooseTrack() }
+            if let scopedURL { open(scopedURL, displayTitle: preferredDisplayTitle, range: playbackRange, metadata: dlnaMetadata) } else { chooseTrack() }
             return
         }
         start(at: isPaused ? scheduledStartFrame : scheduledStartFrame + currentPlayedFrames())
@@ -1036,6 +1060,10 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
 
     func pause() {
         cancelStopFadeout()
+        if dlnaPlayback.isOpen {
+            dlnaPlayback.pause()
+            return
+        }
         if let decodedHTTPStream {
             decodedHTTPStream.suspend()
             playerNode.pause()
@@ -1111,6 +1139,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
 
     func stop() {
         cancelStopFadeout()
+        stopDLNA()
         // Stop during a background open must invalidate its pending result
         // and fallback; otherwise a late CUE seek could restart playback.
         if sourceFile == nil { fileOpenGeneration &+= 1 }
@@ -1190,6 +1219,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     }
 
     private func updateVisualizationDemand() {
+        updateDLNAAnalysisDemand()
         isVisualizationEnabled = mainVisualizationEnabled || milkDropVisualizationEnabled
         needsWaveformSamples = mainNeedsWaveformSamples || milkDropVisualizationEnabled
         updateLiveAnalysisTap()
@@ -1219,6 +1249,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     func setInterfaceVisible(_ visible: Bool) {
         guard isInterfaceVisible != visible else { return }
         isInterfaceVisible = visible
+        updateDLNAAnalysisDemand()
         updateLiveAnalysisTap()
         if let streamingPlayer {
             installStreamingTimeObserver(on: streamingPlayer)
@@ -1227,7 +1258,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
         // AVPlayer owns its own periodic observer; installing the engine timer
         // as well would create a second wakeup source that can never produce a
         // position because streaming playback has no sourceFile.
-        if isPlaying, streamingPlayer == nil { startTimer() }
+        if isPlaying, streamingPlayer == nil, !dlnaPlayback.isOpen { startTimer() }
     }
 
     /// Preserve playback while a connected player-window group is dragged,
@@ -1249,6 +1280,13 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
 
     func seek(to value: Double) {
         guard value.isFinite else { return }
+        if dlnaDevices.selectedID != nil {
+            guard dlnaPlayback.isReady, duration > 0 else { return }
+            let target = min(max(0, value), duration)
+            pendingSeekPosition = target
+            dlnaPlayback.seek(target)
+            return
+        }
         if let streamingPlayer {
             guard streamingHasReportedReady else { return }
             let target = min(max(0, value), duration)
@@ -1272,6 +1310,171 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
         pendingSeekPosition = target
         position = target
         start(at: (sourceFrameRange?.lowerBound ?? 0) + AVAudioFramePosition(target * sourceFile.processingFormat.sampleRate))
+    }
+
+    func restoreOutputDeviceAtLaunch() {
+        guard let rendererID = dlnaDevices.selectedID else { return }
+        let devices = dlnaDevices
+        Task { @MainActor [weak self] in
+            if let _ = await devices.renderer(id: rendererID) { return }
+            guard let self, self.dlnaDevices.selectedID == rendererID,
+                  !self.dlnaPlayback.isReady else { return }
+            self.selectLocalOutputDevice(AudioOutputDeviceManager.systemDefaultSelectionID)
+        }
+    }
+
+    func selectDLNADevice(_ id: String) {
+        guard dlnaDevices.selectedID != id, dlnaDevices.devices.contains(where: { $0.id == id }) else { return }
+        dlnaDevices.select(id)
+        reopenForOutputSelection()
+    }
+
+    func selectLocalOutputDevice(_ id: AudioDeviceID) {
+        let wasDLNA = dlnaDevices.selectedID != nil
+        let shouldReopen = wasDLNA && (isPlaying || isPaused || !sourceStatus.isEmpty)
+        if wasDLNA {
+            stopDLNA()
+            dlnaDevices.select(nil)
+        }
+        if id == AudioOutputDeviceManager.systemDefaultSelectionID {
+            outputDeviceManager.selectSystemDefault()
+        } else {
+            outputDeviceManager.selectDevice(id)
+        }
+        if wasDLNA {
+            applyOutputDevice(outputDeviceManager.selectedDeviceID)
+            if shouldReopen, let scopedURL {
+                open(scopedURL, bookmarkData: dlnaBookmark, displayTitle: preferredDisplayTitle, range: playbackRange, metadata: dlnaMetadata)
+            }
+        }
+    }
+
+    private func reopenForOutputSelection() {
+        guard let scopedURL, isPlaying || isPaused || !sourceStatus.isEmpty else { return }
+        open(scopedURL, bookmarkData: dlnaBookmark, displayTitle: preferredDisplayTitle, range: playbackRange, metadata: dlnaMetadata)
+    }
+
+    func stopDLNA() {
+        dlnaPlayback.stop()
+        guard dlnaGeneration != nil else { return }
+        dlnaGeneration = nil
+        analysisSamplesLock.lock()
+        dlnaAnalysisGeneration = nil
+        analysisSamplesLock.unlock()
+        timer?.invalidate()
+        timer = nil
+        sourceStatus = ""
+    }
+
+    private func updateDLNAAnalysisDemand() {
+        analysisSamplesLock.lock()
+        dlnaAnalysisEnabled = needsLiveAnalysis
+        analysisSamplesLock.unlock()
+    }
+
+    private func openDLNA(_ url: URL, range: AudioPlaybackRange?, rendererID: String, generation: Int) {
+        guard url.isFileURL || isHTTPURL(url) else {
+            reportPlaybackError(for: url, title: "DLNA SOURCE UNSUPPORTED")
+            return
+        }
+        scopedURL = url
+        dlnaGeneration = generation
+        let proxy = networkPreferences.snapshot
+        dlnaProxy = proxy
+        sourceStatus = "CONNECTING"
+        resetLiveAnalysisSamples()
+        analysisSamplesLock.lock()
+        dlnaAnalysisGeneration = generation
+        dlnaAnalysisEnabled = needsLiveAnalysis
+        analysisSamplesLock.unlock()
+        dlnaPlayback.open(url: url, title: preferredDisplayTitle, metadata: dlnaMetadata, range: range, proxy: proxy,
+                          devices: dlnaDevices, rendererID: rendererID,
+                          settings: { [weak self] in
+            guard let self else { return (StreamingEqualizerSettings(), 1) }
+            self.streamingEqualizerSettingsLock.lock()
+            defer { self.streamingEqualizerSettingsLock.unlock() }
+            return (self.streamingEqualizerSettings, self.dlnaVolume)
+        }, analysis: { [weak self] buffer in
+            self?.captureDLNAAnalysis(buffer, generation: generation)
+        })
+    }
+
+    private func captureDLNAAnalysis(_ buffer: AVAudioPCMBuffer, generation: Int) {
+        guard analysisSamplesLock.try() else { return }
+        defer { analysisSamplesLock.unlock() }
+        guard dlnaAnalysisEnabled, dlnaAnalysisGeneration == generation, let samples = buffer.floatChannelData else { return }
+        let count = min(Int(buffer.frameLength), liveAnalysisMixScratch.count)
+        guard count > 0 else { return }
+        let offset = Int(buffer.frameLength) - count
+        let stereo = buffer.format.channelCount > 1
+        for index in 0..<count {
+            let frame = offset + index
+            liveAnalysisMixScratch[index] = stereo ? (samples[0][frame] + samples[1][frame]) * 0.5 : samples[0][frame]
+        }
+        appendLiveAnalysisSamplesLocked(count: count, sampleRate: buffer.format.sampleRate)
+    }
+
+    private func handleDLNAEvent(_ event: DLNAPlayback.Event) {
+        guard dlnaGeneration == fileOpenGeneration, let url = scopedURL else { return }
+        switch event {
+        case .buffering:
+            sourceStatus = "BUFFERING"
+        case .ready(let duration):
+            self.duration = duration ?? 0
+            isPlaying = true
+            isPaused = false
+            title = preferredDisplayTitle
+            sourceStatus = ""
+            onPlaybackReady?(url)
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: visualAnalysisInterval, repeats: true) { [weak self] _ in
+                guard let self, self.isPlaying, self.sourceStatus.isEmpty,
+                      self.needsLiveAnalysis, !self.isVisualUpdatesSuspended else { return }
+                self.updateSpectrum(includesWaveform: self.needsWaveformSamples)
+            }
+        case .state(let playing, let paused, let time):
+            sourceStatus = ""
+            if isPlaying != playing { isPlaying = playing }
+            if isPaused != paused { isPaused = paused }
+            if let time, pendingSeekPosition == nil { position = min(time, duration) }
+            if !playing, !paused { stopDLNA() }
+        case .seekCompleted(let error):
+            if let error { sourceStatus = (error as? DLNAError)?.errorDescription ?? "DLNA SEEK FAILED" }
+            else {
+                sourceStatus = ""
+                if let pendingSeekPosition { position = pendingSeekPosition }
+            }
+            pendingSeekPosition = nil
+        case .metadata(let title):
+            onStreamMetadata?(url, title)
+        case .format(let format, let bitrate):
+            sampleRateKHz = Int((format.sampleRate / 1000).rounded())
+            channelCount = Int(format.channelCount)
+            if !url.isFileURL { onStreamFormatUpdated?(url, format.sampleRate, channelCount) }
+            if let bitrate { publishBitrate(bitrate, for: url) }
+        case .bitrate(let bitrate):
+            publishBitrate(bitrate, for: url)
+        case .finished:
+            stopDLNA()
+            position = duration
+            pendingSeekPosition = nil
+            isPlaying = false
+            isPaused = false
+            onTrackFinished?()
+        case .failed(let error):
+            if let error = error as? DLNAError, case .rendererNotFound = error {
+                selectLocalOutputDevice(AudioOutputDeviceManager.systemDefaultSelectionID)
+                return
+            }
+            stopDLNA()
+            isPlaying = false
+            isPaused = false
+            pendingSeekPosition = nil
+            let message = (error as? DLNAError)?.errorDescription ?? "DLNA CONNECTION LOST"
+            hasPlaybackError = true
+            title = message
+            sourceStatus = message
+        }
     }
 
     private func configureAudioGraph() {
@@ -1336,6 +1539,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     }
 
     private func switchOutputDevice(to deviceID: AudioDeviceID) {
+        guard dlnaDevices.selectedID == nil else { return }
         if let streamingPlayer {
             streamingPlayer.audioOutputDeviceUniqueID = outputDeviceManager.playbackDeviceUID
             return
@@ -1378,6 +1582,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     }
 
     private func handleOutputDeviceUnavailable(fallbackID: AudioDeviceID?) {
+        guard dlnaDevices.selectedID == nil else { return }
         let hadPlayback = isPlaying || isPaused || playerNode.isPlaying || streamingPlayer != nil
         if hadPlayback { stop() }
         applyOutputDevice(fallbackID)
@@ -1393,6 +1598,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
         streamingEqualizerSettings.preamp = equalizer.preamp
         streamingEqualizerSettings.bands = equalizer.bands
         streamingEqualizerSettingsLock.unlock()
+        updateDLNAAnalysisDemand()
         updateLiveAnalysisTap()
 
         // Bypassing AVAudioUnitEQ still leaves its ten filters on the render
@@ -1596,7 +1802,7 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
     }
 
     /// PlaylistManager owns selection; the audio engine only opens the chosen URL.
-    func open(_ requestedURL: URL, bookmarkData: Data? = nil, displayTitle: String? = nil, range: AudioPlaybackRange? = nil) {
+    func open(_ requestedURL: URL, bookmarkData: Data? = nil, displayTitle: String? = nil, range: AudioPlaybackRange? = nil, metadata: DLNATrackMetadata = DLNATrackMetadata()) {
         cancelStopFadeout()
         let url: URL
         if let bookmarkData {
@@ -1626,6 +1832,9 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
         }
         fileOpenGeneration &+= 1
         let generation = fileOpenGeneration
+        stopDLNA()
+        dlnaBookmark = bookmarkData
+        dlnaMetadata = metadata
         httpPlaybackURL = nil
         openedHTTPProxy = nil
         stopDecodedHTTPPlayback()
@@ -1669,6 +1878,10 @@ final class PlaybackController: NSObject, ObservableObject, AVPlayerItemMetadata
             }
         }
         let openingRange = playbackRange
+        if let rendererID = dlnaDevices.selectedID {
+            openDLNA(url, range: openingRange, rendererID: rendererID, generation: generation)
+            return
+        }
         if isHTTPURL(url) {
             startDecodedHTTPStream(for: url, generation: generation)
             return

@@ -876,6 +876,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trackNotifications.onPause = { [weak self] in self?.pausePlayback() }
         trackNotifications.onNext = { [weak self] in self?.playlistTransportAction(4) }
         trackNotifications.onShowWindows = { [weak self] in self?.showWindowsFromNotification() }
+        if playback.dlnaDevices.discoverAtLaunch { playback.dlnaDevices.refresh() }
+        playback.restoreOutputDeviceAtLaunch()
         restorePersistentState()
         playback.onTrackFinished = { [weak self] in
             guard let self else { return }
@@ -1071,6 +1073,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ aNotification: Notification) {
+        playback.stopDLNA()
         trackNotifications.invalidate(removeDelivered: true)
         if let mediaKeyMonitor { NSEvent.removeMonitor(mediaKeyMonitor) }
         if let keyboardShortcutMonitor { NSEvent.removeMonitor(keyboardShortcutMonitor) }
@@ -2440,6 +2443,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configureFileItem("Import Skin…", action: #selector(importSkin(_:)), in: fileMenu)
         configureFileItem("Import EQ Presets…", action: #selector(importEQPresets(_:)), in: fileMenu)
         configureFileItem("Export EQ Presets…", action: #selector(exportEQPresets(_:)), in: fileMenu)
+        if fileMenu.item(withTitle: "Output Device") == nil {
+            if fileMenu.items.last?.isSeparatorItem != true { fileMenu.addItem(.separator()) }
+            let item = NSMenuItem(title: "Output Device", action: nil, keyEquivalent: "")
+            item.submenu = makeOutputDeviceMenu()
+            item.submenu?.delegate = self
+            fileMenu.addItem(item)
+        }
         if let recent = fileMenu.items.first(where: { $0.title == "Open Recent" })?.submenu {
             rebuildRecentMenu(recent)
         }
@@ -2907,41 +2917,84 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeOutputDeviceMenu() -> NSMenu {
-        let menu = NSMenu(title: "Output device")
-        let outputDevices = playback.outputDeviceManager
-        let systemDefaultItem = NSMenuItem(title: "System Default",
-                                           action: #selector(selectSystemDefaultOutputDevice(_:)),
-                                           keyEquivalent: "")
-        systemDefaultItem.target = self
-        systemDefaultItem.state = outputDevices.usesSystemDefault ? .on : .off
-        menu.addItem(systemDefaultItem)
-        menu.addItem(.separator())
-
-        if outputDevices.devices.isEmpty {
-            let item = NSMenuItem(title: "No output devices available", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        } else {
-            for device in outputDevices.devices {
-                let item = NSMenuItem(title: device.name,
-                                      action: #selector(selectOutputDevice(_:)),
-                                      keyEquivalent: "")
-                item.target = self
-                item.representedObject = NSNumber(value: device.id)
-                item.state = device.id == outputDevices.selectionDeviceID ? .on : .off
-                menu.addItem(item)
-            }
-        }
+        let menu = NSMenu(title: "Output Device")
+        populateOutputDeviceMenu(menu)
         return menu
     }
 
-    @objc private func selectSystemDefaultOutputDevice(_ sender: NSMenuItem) {
-        playback.outputDeviceManager.selectSystemDefault()
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu.title == "Output Device" { populateOutputDeviceMenu(menu) }
+    }
+
+    private func populateOutputDeviceMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let outputs = playback.outputDeviceManager
+        let dlna = playback.dlnaDevices
+        let systemDefault = NSMenuItem(title: "System Default", action: #selector(selectOutputDevice(_:)), keyEquivalent: "")
+        systemDefault.target = self
+        systemDefault.representedObject = NSNumber(value: AudioOutputDeviceManager.systemDefaultSelectionID)
+        systemDefault.state = dlna.selectedID == nil && outputs.usesSystemDefault ? .on : .off
+        menu.addItem(systemDefault)
+
+        func heading(_ title: String) {
+            menu.addItem(.separator())
+            if #available(macOS 14, *) {
+                menu.addItem(.sectionHeader(title: title))
+            } else {
+                menu.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
+            }
+        }
+
+        func addLocalDevice(_ device: AudioOutputDevice, indentation: Int) {
+            let item = NSMenuItem(title: device.name, action: #selector(selectOutputDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.indentationLevel = indentation
+            item.representedObject = NSNumber(value: device.id)
+            item.state = dlna.selectedID == nil && device.id == outputs.selectionDeviceID ? .on : .off
+            menu.addItem(item)
+        }
+
+        func isBluetooth(_ device: AudioOutputDevice) -> Bool {
+            device.type == "Bluetooth" || device.type == "Bluetooth LE"
+        }
+
+        for device in outputs.devices where !isBluetooth(device) {
+            addLocalDevice(device, indentation: 0)
+        }
+
+        heading("Bluetooth")
+        for device in outputs.devices where isBluetooth(device) {
+            addLocalDevice(device, indentation: 1)
+        }
+
+        heading("DLNA")
+        for device in dlna.devices {
+            let item = NSMenuItem(title: device.name, action: #selector(selectDLNAOutputDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.indentationLevel = 1
+            item.representedObject = device.id
+            item.state = device.id == dlna.selectedID ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        let refresh = NSMenuItem(title: "Refresh DLNA Devices", action: #selector(refreshDLNADevices(_:)), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
     }
 
     @objc private func selectOutputDevice(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? NSNumber else { return }
-        playback.outputDeviceManager.selectDevice(AudioDeviceID(value.uint32Value))
+        playback.selectLocalOutputDevice(AudioDeviceID(value.uint32Value))
+    }
+
+    @objc private func selectDLNAOutputDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        playback.selectDLNADevice(id)
+    }
+
+    @objc private func refreshDLNADevices(_ sender: NSMenuItem) {
+        playback.dlnaDevices.refresh()
     }
 
     func showOutputDeviceMenu(with event: NSEvent) {
@@ -3123,7 +3176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         standalonePlaybackURL = url
         resetInfoTarget()
         prepareTrackNotification(for: entry)
-        playback.open(url, displayTitle: entry.title)
+        playback.open(url, displayTitle: entry.title, metadata: DLNATrackMetadata(title: entry.trackTitle, artist: entry.artist))
         observePlayingEntryTitle(entry)
         infoModel.showForPlayback(url)
     }
@@ -3255,7 +3308,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         playlistManager.play(entry, in: playlist, revealIfNeeded: shouldReveal)
         prepareTrackNotification(for: entry)
         playback.open(entry.url, bookmarkData: entry.bookmarkData, displayTitle: entry.title,
-                      range: entry.cue.map { AudioPlaybackRange(start: $0.start, end: $0.end) })
+                      range: entry.cue.map { AudioPlaybackRange(start: $0.start, end: $0.end) },
+                      metadata: DLNATrackMetadata(title: entry.trackTitle, artist: entry.artist))
         playbackRatingEvent = PlaybackRatingEvent(playlistID: playlist.id, entryID: entry.id)
         observePlayingEntryTitle(entry)
         infoModel.showForPlayback(entry.url)
@@ -3278,7 +3332,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         playlistManager.play(entry, in: playlist, revealIfNeeded: shouldReveal)
         prepareTrackNotification(for: entry)
         playback.open(entry.url, bookmarkData: entry.bookmarkData, displayTitle: entry.title,
-                      range: entry.cue.map { AudioPlaybackRange(start: $0.start, end: $0.end) })
+                      range: entry.cue.map { AudioPlaybackRange(start: $0.start, end: $0.end) },
+                      metadata: DLNATrackMetadata(title: entry.trackTitle, artist: entry.artist))
         playbackRatingEvent = PlaybackRatingEvent(playlistID: playlist.id, entryID: entry.id)
         observePlayingEntryTitle(entry)
         infoModel.showForPlayback(entry.url)
@@ -3315,6 +3370,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func seekPlayback(to position: TimeInterval) {
+        guard playback.duration > 0 else { return }
         resetInfoTarget()
         invalidateAutomaticRatingEvent()
         playback.cancelPendingStopFadeout()
@@ -4004,6 +4060,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindowState: settingsWindowState,
             statusBarPreferences: statusBarPreferences,
             outputDevices: playback.outputDeviceManager,
+            dlnaDevices: playback.dlnaDevices,
+            selectLocalOutput: playback.selectLocalOutputDevice,
+            selectDLNAOutput: playback.selectDLNADevice,
             networkPreferences: playback.networkPreferences,
             fileAssociationPreferences: fileAssociationPreferences
         ))
@@ -5325,6 +5384,14 @@ private struct SettingsView: View {
     @ObservedObject var settingsWindowState: SettingsWindowState
     @ObservedObject var statusBarPreferences: StatusBarPreferences
     @ObservedObject var outputDevices: AudioOutputDeviceManager
+    @ObservedObject var dlnaDevices: DLNADevices
+    let selectLocalOutput: (AudioDeviceID) -> Void
+    let selectDLNAOutput: (String) -> Void
+
+    private enum OutputSelection: Hashable {
+        case local(AudioDeviceID)
+        case dlna(String)
+    }
     @ObservedObject var networkPreferences: NetworkPreferences
     @ObservedObject var fileAssociationPreferences: FileAssociationPreferences
     @ObservedObject private var ratingPreferences = RatingPreferences.shared
@@ -5495,7 +5562,7 @@ private struct SettingsView: View {
                                 .foregroundColor(.secondary)
                                 .frame(width: 110, alignment: .leading)
                         }
-                        .tag(AudioOutputDeviceManager.systemDefaultSelectionID)
+                        .tag(OutputSelection.local(AudioOutputDeviceManager.systemDefaultSelectionID))
 
                         ForEach(outputDevices.devices) { device in
                             HStack(spacing: 10) {
@@ -5506,13 +5573,30 @@ private struct SettingsView: View {
                                     .foregroundColor(.secondary)
                                     .frame(width: 110, alignment: .leading)
                             }
-                            .tag(device.id)
+                            .tag(OutputSelection.local(device.id))
+                        }
+                        ForEach(dlnaDevices.devices) { device in
+                            HStack(spacing: 10) {
+                                Text(device.name)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Text("DLNA")
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 110, alignment: .leading)
+                            }
+                            .tag(OutputSelection.dlna(device.id))
                         }
                     }
                     .listStyle(.inset)
-                }
-                .frame(minHeight: 220, maxHeight: 240)
+                    .frame(minHeight: 150, maxHeight: 240)
 
+                    HStack {
+                        Button("Refresh DLNA Devices") { dlnaDevices.refresh() }
+                            .disabled(dlnaDevices.isSearching)
+                        Toggle("Search for DLNA devices at launch", isOn: $dlnaDevices.discoverAtLaunch)
+                    }
+                    .padding(.top, 8)
+                }
             }
         }
         .padding(20)
@@ -5616,15 +5700,17 @@ private struct SettingsView: View {
         )
     }
 
-    private var selectedOutputDevice: Binding<AudioDeviceID?> {
+    private var selectedOutputDevice: Binding<OutputSelection?> {
         Binding(
-            get: { outputDevices.selectionDeviceID },
-            set: { newValue in
-                guard let newValue else { return }
-                if newValue == AudioOutputDeviceManager.systemDefaultSelectionID {
-                    outputDevices.selectSystemDefault()
-                } else {
-                    outputDevices.selectDevice(newValue)
+            get: {
+                if let id = dlnaDevices.selectedID { return .dlna(id) }
+                return outputDevices.selectionDeviceID.map(OutputSelection.local)
+            },
+            set: { selection in
+                switch selection {
+                case .local(let id): selectLocalOutput(id)
+                case .dlna(let id): selectDLNAOutput(id)
+                case nil: break
                 }
             }
         )

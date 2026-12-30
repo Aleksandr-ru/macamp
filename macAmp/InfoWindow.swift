@@ -74,6 +74,7 @@ final class InfoWindowModel: ObservableObject {
 
         var url: URL?
         var artwork: NSImage?
+        var artworkData: Data?
         var rating = 0
         var canSetRating = false
         var streamMetadataTitle: String?
@@ -249,12 +250,13 @@ final class InfoWindowModel: ObservableObject {
         content = updated
     }
 
-    private static func loadContent(for url: URL) -> Content {
+    static func loadContent(for url: URL, metadataOnly: Bool = false, includeArtwork: Bool = false) -> Content {
         var result = Content(url: url)
         guard url.isFileURL else { return result }
         let asset = AVURLAsset(url: url)
         let semaphore = DispatchSemaphore(value: 0)
-        asset.loadValuesAsynchronously(forKeys: ["commonMetadata", "metadata", "duration"]) { semaphore.signal() }
+        let keys = metadataOnly ? ["commonMetadata", "metadata"] : ["commonMetadata", "metadata", "duration"]
+        asset.loadValuesAsynchronously(forKeys: keys) { semaphore.signal() }
         guard semaphore.wait(timeout: .now() + 10) == .success else { return result }
 
         let metadata = asset.commonMetadata + asset.metadata
@@ -300,13 +302,17 @@ final class InfoWindowModel: ObservableObject {
         result.fields = definitions.compactMap { label, frame, commonKey in
             tableText(id3Frame: frame, commonKey: commonKey).map { (label, $0) }
         }
+        if !metadataOnly || includeArtwork {
+            result.artworkData = id3("APIC")?.dataValue
+                ?? metadata.first(where: { $0.commonKey == .commonKeyArtwork })?.dataValue
+        }
+        if metadataOnly { return result }
         result.lyrics = firstText(id3Frame: "USLT")
         result.comment = firstText(id3Frame: "COMM", commonKey: .commonKeyDescription)
         result.webURL = text(id3("WXXX"))
         result.copyright = firstText(id3Frame: "TCOP", commonKey: .commonKeyCopyrights)
 
-        if let artworkData = id3("APIC")?.dataValue
-            ?? metadata.first(where: { $0.commonKey == .commonKeyArtwork })?.dataValue {
+        if let artworkData = result.artworkData {
             result.artwork = NSImage(data: artworkData)
         }
         // Info is also a read-only consumer. It uses the same macAmp-first,

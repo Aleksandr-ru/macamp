@@ -192,6 +192,8 @@ final class HTTPAudioStreamDecoder: NSObject, URLSessionDataDelegate {
     var onReady: ((AVAudioFormat, Int?) -> Void)?
     var onBitrate: ((Int) -> Void)?
     var onBuffer: ((AVAudioPCMBuffer) -> Void)?
+    // Set before start() to consume PCM on the serial decoder queue.
+    var consumeDecodedBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onMetadata: ((String) -> Void)?
     var onFailure: ((Error) -> Void)?
 
@@ -585,9 +587,13 @@ final class HTTPAudioStreamDecoder: NSObject, URLSessionDataDelegate {
                     }
                     if outputFrames > 0 {
                         buffer.frameLength = AVAudioFrameCount(outputFrames)
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self, !self.isCancelled else { return }
-                            self.onBuffer?(buffer)
+                        if let consumeDecodedBuffer {
+                            consumeDecodedBuffer(buffer)
+                        } else {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, !self.isCancelled else { return }
+                                self.onBuffer?(buffer)
+                            }
                         }
                     }
                     if outputFrames == 0, context.packetIndex == oldIndex { return }
