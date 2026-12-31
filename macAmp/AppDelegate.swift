@@ -4511,9 +4511,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         let frame = magnetizedResizeFrame(requestedFrame,
                                           for: panel,
                                           fixedLeft: left,
-                                          verticalAnchor: verticalAnchor)
-        let actualWidth = frame.width / scale
-        let actualHeight = frame.height / scale
+                                          verticalAnchor: verticalAnchor,
+                                          minimumSize: NSSize(width: 275 * scale, height: (context.shade.isEnabled ? 14 : 116) * scale))
+        let actualWidth = max(275, frame.width / scale)
+        let actualHeight = max(context.shade.isEnabled ? 14 : 116, frame.height / scale)
         context.layout.width = actualWidth
         if !context.shade.isEnabled { context.layout.height = actualHeight }
         context.model.unshadedWindowWidth = actualWidth
@@ -4615,10 +4616,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         let frame = magnetizedResizeFrame(requestedFrame,
                                           for: playlistWindow,
                                           fixedLeft: left,
-                                          verticalAnchor: .top(top))
+                                          verticalAnchor: .top(top),
+                                          minimumSize: NSSize(width: 275 * scale, height: 116 * scale))
         isRepositioningPlaylist = true
-        playlistLayout.width = frame.width / scale
-        playlistLayout.height = frame.height / scale
+        playlistLayout.width = max(275, frame.width / scale)
+        playlistLayout.height = max(116, frame.height / scale)
         playlistWindow.setFrame(frame, display: true)
         playlistWindow.minSize = NSSize(width: 275 * scale, height: 116 * scale)
         isRepositioningPlaylist = false
@@ -4654,7 +4656,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         _ proposedFrame: NSRect,
         for panel: NSWindow,
         fixedLeft: CGFloat,
-        verticalAnchor: ResizeVerticalAnchor
+        verticalAnchor: ResizeVerticalAnchor,
+        minimumSize: NSSize = NSSize(width: 1, height: 1)
     ) -> NSRect {
         var frame = proposedFrame
         frame.origin.x = fixedLeft
@@ -4683,6 +4686,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
 
         func considerRight(_ target: CGFloat) {
             guard rightRatio > 0 else { return }
+            let targetWidth = (target - fixedLeft) / rightRatio
+            // Magnetic alignment must obey the same minimum as the resize
+            // grid; otherwise PLEDIT's renderer can reject the entire frame.
+            guard targetWidth >= minimumSize.width else { return }
             let distance = abs(visibleFrame.maxX - target)
             guard distance <= threshold, distance < rightDistance else { return }
             rightDistance = distance
@@ -4691,10 +4698,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
 
         func considerBottom(_ target: CGFloat) {
             guard movesBottomEdge, heightRatio > 0, let fixedTop else { return }
+            let targetHeight = (fixedTop - target) / heightRatio
+            guard targetHeight >= minimumSize.height else { return }
             let distance = abs(visibleFrame.minY - target)
             guard distance <= threshold, distance < bottomDistance else { return }
             bottomDistance = distance
-            let targetHeight = (fixedTop - target) / heightRatio
             bottomTarget = fixedTop - targetHeight
         }
 
@@ -4789,9 +4797,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
                    height: 14 * scale),
             for: playlistWindow,
             fixedLeft: left,
-            verticalAnchor: .bottom(playlistWindow.frame.minY)
+            verticalAnchor: .bottom(playlistWindow.frame.minY),
+            minimumSize: NSSize(width: 275 * scale, height: 14 * scale)
         )
-        playlistLayout.width = frame.width / scale
+        playlistLayout.width = max(275, frame.width / scale)
         playlistWindow.setFrame(frame, display: true)
         playlistWindow.minSize = NSSize(width: 275 * scale, height: 14 * scale)
         playlistWindow.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: 14 * scale)
