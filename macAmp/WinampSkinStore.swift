@@ -1222,7 +1222,8 @@ final class WinampSkinStore: ObservableObject {
         // the native left and right field tiles.
         if let titleImage {
             let textX = titleStart + (textWidth - exactTextWidth) / 2
-            draw(titleImage, CGFloat(textX), CGFloat(height - 11), titleImage.size.width, 7)
+            titleImage.draw(in: NSRect(x: CGFloat(textX), y: CGFloat(height - 11), width: titleImage.size.width, height: 7),
+                            from: .zero, operation: .sourceOver, fraction: 1)
         }
         draw(sprite(78, stateY, 25, 20), CGFloat(x), CGFloat(height - 20), 25, 20); x += 25
         let remaining = width - 25 - x
@@ -1299,13 +1300,19 @@ final class WinampSkinStore: ObservableObject {
         guard let sheet = bitmap(named: "GEN.BMP"),
               let rep = NSBitmapImageRep(data: sheet.tiffRepresentation ?? Data()) else { return nil }
         let delimiterY = 90
-        guard let delimiter = rep.colorAt(x: 0, y: delimiterY) else { return nil }
+        let row = isActive ? 88 : 96
+        guard rep.pixelsWide > 0, rep.pixelsHigh >= row + 7,
+              let delimiter = rep.colorAt(x: 0, y: delimiterY) else { return nil }
         var offsets: [Int] = [], widths: [Int] = [], position = 0
         for _ in 0..<26 {
             while position < rep.pixelsWide, rep.colorAt(x: position, y: delimiterY) == delimiter { position += 1 }
+            guard position < rep.pixelsWide else { return nil }
             let start = position
             while position < rep.pixelsWide, rep.colorAt(x: position, y: delimiterY) != delimiter { position += 1 }
-            offsets.append(start); widths.append(max(1, position - start))
+            // Some skins replace the font with a continuous background texture.
+            // Require a terminating delimiter for every glyph before rendering.
+            guard position < rep.pixelsWide else { return nil }
+            offsets.append(start); widths.append(position - start)
         }
         let letters = text.uppercased().compactMap { character -> (Int, Int)? in
             guard let ascii = character.asciiValue, ascii >= 65, ascii <= 90 else { return nil }
@@ -1316,7 +1323,6 @@ final class WinampSkinStore: ObservableObject {
               let source = sheet.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
         let output = NSImage(size: NSSize(width: width, height: 7)); output.lockFocus()
         var x = 0
-        let row = isActive ? 88 : 96
         for (offset, glyphWidth) in letters {
             if let glyph = source.cropping(to: CGRect(x: offset, y: row, width: glyphWidth, height: 7)) {
                 NSImage(cgImage: glyph, size: NSSize(width: glyphWidth, height: 7)).draw(at: NSPoint(x: x, y: 0), from: .zero, operation: .copy, fraction: 1)
