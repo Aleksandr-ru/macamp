@@ -283,6 +283,7 @@ final class TagEditorModel: ObservableObject {
             return
         }
 
+        setFields(fields)
         let artworkChange = artworkChange
         let tagEnabled = values.tagEnabled
         isSaving = true
@@ -310,6 +311,11 @@ final class TagEditorModel: ObservableObject {
                 completion(result)
             }
         }
+    }
+
+    func setFields(_ fields: TagEditorFields) {
+        guard values.fields != fields else { return }
+        values.fields = fields
     }
 
     func setArtwork(_ data: Data) {
@@ -1707,11 +1713,17 @@ final class TagEditorPanelView: NSView {
         autoresizingMask = [.width, .height]
         artworkContent.onChoose = { [weak self] in self?.chooseArtwork() }
         artworkContent.onRemove = { [weak self] in self?.removeArtwork() }
-        metadataContent.onMetadataTypeToggle = { [weak self] enabled in self?.model.setTagEnabled(enabled) }
-        metadataContent.onGetFromFilename = { [weak self] in self?.model.getFromFilename() }
-        metadataContent.onCopyFromID3v1 = { [weak self] in self?.model.copyFromID3v1() }
+        metadataContent.onMetadataTypeToggle = { [weak self] enabled in
+            self?.performModelEdit { $0.setTagEnabled(enabled) }
+        }
+        metadataContent.onGetFromFilename = { [weak self] in
+            self?.performModelEdit { $0.getFromFilename() }
+        }
+        metadataContent.onCopyFromID3v1 = { [weak self] in
+            self?.performModelEdit { $0.copyFromID3v1() }
+        }
         metadataContent.onReloadWithEncoding = { [weak self] in
-            self?.model.reload(with: .windowsCP1251)
+            self?.performModelEdit { $0.reload(with: .windowsCP1251) }
         }
         metadataContent.onUndoChanges = { [weak self] in self?.model.undoChanges() }
         metadataContent.onFieldsChanged = { [weak self] in self?.updateActionButtons() }
@@ -2017,6 +2029,13 @@ final class TagEditorPanelView: NSView {
         )
     }
 
+    private func performModelEdit(_ edit: (TagEditorModel) -> Void) {
+        // Model changes refresh the whole form. Capture the unsaved text first
+        // so artwork and partial metadata edits cannot restore stale fields.
+        model.setFields(currentFields())
+        edit(model)
+    }
+
     private func chooseArtwork() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.jpeg, .png, .gif, .tiff, .bmp]
@@ -2028,11 +2047,11 @@ final class TagEditorPanelView: NSView {
         let data = try? Data(contentsOf: url)
         if beganScope { url.stopAccessingSecurityScopedResource() }
         guard let data, data.count <= 64 * 1024 * 1024, NSImage(data: data) != nil else { return }
-        model.setArtwork(data)
+        performModelEdit { $0.setArtwork(data) }
     }
 
     private func removeArtwork() {
-        model.removeArtwork()
+        performModelEdit { $0.removeArtwork() }
     }
 
     @objc private func cancel(_ sender: Any?) { onCancel() }

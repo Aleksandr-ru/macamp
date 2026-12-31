@@ -731,7 +731,7 @@ private enum StatusBarImages {
 }
 
 @NSApplicationMain
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
 
     static weak var shared: AppDelegate?
     var currentInterfaceScale: Double { interfaceScale.factor }
@@ -1370,31 +1370,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleLocalPlaybackShortcut(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // Settings is a native control window, not part of the Winamp player
-        // surface. Consume only the player's physical hotkeys here so their
-        // Playback-menu key equivalents cannot act on the player while a
-        // setting is being edited. Text input continues through AppKit.
-        if (event.window ?? NSApp.keyWindow) === preferencesWindow {
-            return suppressPlaybackShortcutInSettings(event, modifiers: modifiers)
-        }
+        // Dialogs own all keyboard input, including navigation outside text
+        // fields. Menu validation applies the same boundary to key equivalents.
+        guard allowsPlayerKeyboardCommands(from: event.window ?? NSApp.keyWindow) else { return false }
 
         if handleCurrentTrackMetadataShortcut(event, modifiers: modifiers) { return true }
-
-        // The metadata editor owns its keyboard navigation and editing shortcuts.
-        // Text events stay with AppKit, while other key events are consumed
-        // here so the main Playback menu cannot reinterpret them as player
-        // shortcuts (notably the arrow keys).
-        if (event.window ?? NSApp.keyWindow) === tagEditorWindow {
-            if isEditingText(for: event) || isSelectableTextViewFocused(for: event) {
-                return false
-            }
-            switch event.keyCode {
-            case 36, 48, 49, 53, 76: // Return, Tab, Space, Escape, keypad Enter
-                return false
-            default:
-                return true
-            }
-        }
 
         // Modal dialogs and text fields still pass through the application's
         // local event monitor. Let AppKit deliver those key events to the
@@ -1479,71 +1459,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func suppressPlaybackShortcutInSettings(
-        _ event: NSEvent,
-        modifiers: NSEvent.ModifierFlags
-    ) -> Bool {
-        guard !isEditingText(for: event) else { return false }
-
-        let keyCode = event.keyCode
-        // Ignore hardware-specific flags such as `.function` and
-        // `.numericPad`; the player router treats those as the same physical
-        // key as well.
-        let shortcutModifiers = modifiers.intersection([.command, .option, .control, .shift])
-        // A SwiftUI List is hosted by an NSTableView. Move its selection here
-        // and consume the event: passing it through would let the Controls
-        // menu reinterpret the same arrow as a player volume shortcut.
-        if shortcutModifiers.isEmpty,
-           [125, 126].contains(event.keyCode),
-           moveSettingsListSelection(for: event) {
-            return true
-        }
-        switch shortcutModifiers {
-        case []:
-            // Transport, seek, jump-to-file and volume shortcuts.
-            return [1, 6, 7, 8, 9, 11, 15, 38, 123, 124, 125, 126].contains(keyCode)
-        case [.command]:
-            // Windowshade and player-surface zoom.
-            return keyCode == 13 || keyCode == 24 || keyCode == 27
-        case [.shift]:
-            return keyCode == 9
-        case [.option]:
-            // Always-on-top, close, metadata editor and player-window toggles.
-            return [0, 5, 9, 13, 14, 20, 34].contains(keyCode)
-        case [.command, .option]:
-            // Playlist title rebuild.
-            return keyCode == 14
-        case [.command, .shift]:
-            // Visualization toggle (physical K key).
-            return keyCode == 40
-        default:
-            // Control+0…5 is the player rating shortcut. It has no effect
-            // through Settings today, but keeping it suppressed makes this
-            // window boundary explicit if routing changes later.
-            return shortcutModifiers == [.control] && ratingShortcutValue(for: keyCode) != nil
-        }
+    /// Only the skinned player surfaces participate in the Winamp key router.
+    /// This also covers new native dialogs without a per-dialog key blacklist.
+    private func allowsPlayerKeyboardCommands(from sourceWindow: NSWindow?) -> Bool {
+        guard NSApp.modalWindow == nil,
+              let sourceWindow,
+              sourceWindow.attachedSheet == nil,
+              isSkinnedPlayerWindow(sourceWindow) else { return false }
+        // A non-activating player panel can be the event source while a native
+        // dialog remains key. Do not let that bypass the dialog boundary.
+        if let keyWindow = NSApp.keyWindow, !isSkinnedPlayerWindow(keyWindow) { return false }
+        return true
     }
 
-    private func moveSettingsListSelection(for event: NSEvent) -> Bool {
-        var responder = (event.window ?? NSApp.keyWindow)?.firstResponder
-        while let current = responder {
-            if let table = current as? NSTableView {
-                let rows = table.numberOfRows
-                guard rows > 0 else { return false }
-                let selectedRows = table.selectedRowIndexes
-                let target: Int
-                if event.keyCode == 126 { // ↑
-                    target = selectedRows.isEmpty ? rows - 1 : max(0, selectedRows.first! - 1)
-                } else { // ↓
-                    target = selectedRows.isEmpty ? 0 : min(rows - 1, selectedRows.last! + 1)
-                }
-                table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
-                table.scrollRowToVisible(target)
-                return true
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        var menu = menuItem.menu
+        while let current = menu {
+            if current === controlsMenu || current === windowMenu {
+                // Returning an event from the local monitor alone is not enough:
+                // AppKit checks main-menu equivalents before the field editor.
+                let event = NSApp.currentEvent
+                let sourceWindow = event?.type == .keyDown ? event?.window : nil
+                // The status-bar Playback menu also works with no key window.
+                return allowsPlayerKeyboardCommands(from: sourceWindow ?? NSApp.keyWindow ?? window)
             }
-            responder = current.nextResponder
+            menu = current.supermenu
         }
-        return false
+        return menuItem.isEnabled
     }
 
     private func isEditingText(for event: NSEvent) -> Bool {
@@ -1552,16 +1494,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         while let current = responder {
             if let textView = current as? NSTextView, textView.isEditable { return true }
             if let textField = current as? NSTextField, textField.isEditable { return true }
-            responder = current.nextResponder
-        }
-        return false
-    }
-
-    private func isSelectableTextViewFocused(for event: NSEvent) -> Bool {
-        let window = event.window ?? NSApp.keyWindow
-        var responder = window?.firstResponder
-        while let current = responder {
-            if let textView = current as? NSTextView, textView.isSelectable { return true }
             responder = current.nextResponder
         }
         return false
@@ -1688,7 +1620,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               sourceWindow === window
                 || sourceWindow === equalizerWindow
                 || sourceWindow === infoWindow
-                || sourceWindow === tagEditorWindow
                 || sourceWindow === visualizationWindow
                 || playlistWindows.values.contains(where: { $0 === sourceWindow }) else {
             return false
