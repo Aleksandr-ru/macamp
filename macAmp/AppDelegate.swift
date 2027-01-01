@@ -5028,35 +5028,80 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         var snappedScreenRight: CGFloat?
         var snappedScreenBottom: CGFloat?
         var snappedScreenTop: CGFloat?
-        for neighbour in neighbours {
+        typealias SnapTarget = (origin: CGFloat, distance: CGFloat)
+        var horizontalAlignment: SnapTarget?
+        var verticalAlignment: SnapTarget?
+        var horizontalContact: SnapTarget?
+        var verticalContact: SnapTarget?
+
+        func consider(_ origin: CGFloat, from current: CGFloat, best: inout SnapTarget?) {
+            let distance = abs(origin - current)
+            if let previous = best {
+                // Resolve equal-distance targets by coordinate, rather than
+                // whichever neighbour happened to be visited last.
+                guard distance < previous.distance
+                    || (distance == previous.distance && origin < previous.origin) else { return }
+            }
+            best = (origin, distance)
+        }
+
+        // Collect candidates from the original frame. Mutating it inside
+        // this loop made later neighbours undo earlier edge alignments.
+        for neighbour in neighbours where neighbour !== movingWindow && neighbour.isVisible {
             let other = neighbour.frame
             // Snap to a neighbouring playlist even while the windows have not
             // started overlapping yet.  The old overlap-only branch made two
             // vertically offset editors feel like they had no magnetism.
             let verticallyClose = frame.maxY >= other.minY - threshold && frame.minY <= other.maxY + threshold
             let horizontallyClose = frame.maxX >= other.minX - threshold && frame.minX <= other.maxX + threshold
+            let nearLeft = abs(frame.minX - other.maxX) <= threshold
+            let nearRight = abs(frame.maxX - other.minX) <= threshold
+            let nearBottom = abs(frame.minY - other.maxY) <= threshold
+            let nearTop = abs(frame.maxY - other.minY) <= threshold
             if verticallyClose {
-                if abs(frame.minX - other.maxX) <= threshold { frame.origin.x = other.maxX - seamOverlap }
-                if abs(frame.maxX - other.minX) <= threshold { frame.origin.x = other.minX - frame.width + seamOverlap }
+                if nearLeft {
+                    consider(other.maxX - seamOverlap, from: frame.minX, best: &horizontalContact)
+                }
+                if nearRight {
+                    consider(other.minX - frame.width + seamOverlap, from: frame.minX, best: &horizontalContact)
+                }
             }
             if horizontallyClose {
-                if abs(frame.minY - other.maxY) <= threshold { frame.origin.y = other.maxY - seamOverlap }
-                if abs(frame.maxY - other.minY) <= threshold { frame.origin.y = other.minY - frame.height + seamOverlap }
+                if nearBottom {
+                    consider(other.maxY - seamOverlap, from: frame.minY, best: &verticalContact)
+                }
+                if nearTop {
+                    consider(other.minY - frame.height + seamOverlap, from: frame.minY, best: &verticalContact)
+                }
             }
             // Side-by-side windows also align to a common top or bottom edge.
-            if abs(frame.maxY - other.maxY) <= threshold { frame.origin.y = other.maxY - frame.height }
-            if abs(frame.minY - other.minY) <= threshold { frame.origin.y = other.minY }
+            // Do not attract unrelated windows elsewhere on the same row.
+            if verticallyClose && (nearLeft || nearRight) {
+                if abs(frame.maxY - other.maxY) <= threshold {
+                    consider(other.maxY - frame.height, from: frame.minY, best: &verticalAlignment)
+                }
+                if abs(frame.minY - other.minY) <= threshold {
+                    consider(other.minY, from: frame.minY, best: &verticalAlignment)
+                }
+            }
             // Stacked windows also align to a common left or right edge.
-            if abs(frame.minX - other.minX) <= threshold { frame.origin.x = other.minX }
-            if abs(frame.maxX - other.maxX) <= threshold { frame.origin.x = other.maxX - frame.width }
-            if frame.maxY > other.minY && frame.minY < other.maxY {
-                if abs(frame.minX - other.maxX) <= threshold { frame.origin.x = other.maxX - seamOverlap }
-                if abs(frame.maxX - other.minX) <= threshold { frame.origin.x = other.minX - frame.width + seamOverlap }
+            if horizontallyClose && (nearBottom || nearTop) {
+                if abs(frame.minX - other.minX) <= threshold {
+                    consider(other.minX, from: frame.minX, best: &horizontalAlignment)
+                }
+                if abs(frame.maxX - other.maxX) <= threshold {
+                    consider(other.maxX - frame.width, from: frame.minX, best: &horizontalAlignment)
+                }
             }
-            if frame.maxX > other.minX && frame.minX < other.maxX {
-                if abs(frame.minY - other.maxY) <= threshold { frame.origin.y = other.maxY - seamOverlap }
-                if abs(frame.maxY - other.minY) <= threshold { frame.origin.y = other.minY - frame.height + seamOverlap }
-            }
+        }
+        // Preserve a common group edge before applying seam overlap against
+        // another neighbour. Each axis is settled exactly once; the nearest
+        // alignment wins even when both left/right or top/bottom are in range.
+        if let target = horizontalAlignment ?? horizontalContact {
+            frame.origin.x = target.origin
+        }
+        if let target = verticalAlignment ?? verticalContact {
+            frame.origin.y = target.origin
         }
         // Screen edges have the final priority over window-to-window alignment.
         if includeScreenEdges, let screen = screenFrame(containing: frame) ?? NSScreen.main?.visibleFrame {
