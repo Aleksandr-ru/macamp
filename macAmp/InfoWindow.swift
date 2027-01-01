@@ -759,7 +759,7 @@ final class InfoPanelView: NSView {
         if let target = documentView.hitTest(documentPoint) as? InfoCursorTarget {
             target.updateCursor(atWindowPoint: windowPoint)
         } else {
-            NSCursor.arrow.set()
+            (skin.cursor(named: "NORMAL.CUR") ?? .arrow).set()
         }
     }
 }
@@ -943,7 +943,7 @@ private final class InfoWrappedTextView: NSView, InfoCursorTarget {
         if onClick != nil || link(at: point) != nil {
             NSCursor.pointingHand.set()
         } else {
-            NSCursor.arrow.set()
+            (WinampSkinStore.shared.cursor(named: "NORMAL.CUR") ?? .arrow).set()
         }
     }
 

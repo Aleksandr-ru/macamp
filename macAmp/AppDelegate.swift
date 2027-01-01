@@ -1347,7 +1347,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         if cursorRegion(point, x: 0, y: 0, width: max(0, width - 20), height: 20) {
             return skinCursor(named: "TITLEBAR.CUR", fallback: SkinCursors.move)
         }
-        return .arrow
+        return skinCursor(named: "NORMAL.CUR", fallback: .arrow)
     }
 
     private func playlistWindowShadeState(for sourceWindow: NSWindow) -> Bool? {
@@ -6268,12 +6268,16 @@ private struct PlaylistView: View {
                     visibleCount: visiblePlaylistEntryCount
                 )
             }
-            .onChange(of: fontScale.percent) { _ in
+            .onChange(of: entryHeight) { _ in
+                let position = min(max(0, playlist.scrollPosition), max(0, playlist.entries.count - 1))
                 manager.visibleRangeChanged(
                     for: playlist,
-                    firstEntry: playlist.scrollPosition,
+                    firstEntry: position,
                     visibleCount: visiblePlaylistEntryCount
                 )
+                guard playlist.entries.indices.contains(position) else { return }
+                let entryID = playlist.entries[position].id
+                DispatchQueue.main.async { proxy.scrollTo(entryID, anchor: .top) }
             }
         }
     }
@@ -6292,12 +6296,15 @@ private struct PlaylistView: View {
                 )
             }
         }
-        // Stable entry IDs preserve normal row updates, while this
-        // coarse identity changes only after insertion/removal. It
-        // prevents LazyVStack from retaining stale drawing hosts for
-        // rows that moved to another index after deletion.
+        // Invalidate cached lazy row sizes when either font choice or font
+        // scale changes the line height, including rows currently offscreen.
+        .id(entryHeight)
+        // Discard stale row hosts after insertion/removal as well.
         .id(playlist.structureRevision)
-        .frame(maxWidth: .infinity, minHeight: max(1, layout.height - 58), alignment: .topLeading)
+        // All rows have the same height; use their exact extent instead of
+        // LazyVStack's estimate so scrolling cannot reveal a trailing gap.
+        .frame(maxWidth: .infinity)
+        .frame(height: max(1, layout.height - 58, CGFloat(playlist.entries.count) * entryHeight), alignment: .topLeading)
         .overlay(
             Group {
                 if playlist.entries.isEmpty, dropInsertionIndex == 0 {
@@ -6371,6 +6378,7 @@ private struct PlaylistView: View {
                 .frame(maxWidth: .infinity, minHeight: entryHeight)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: entryHeight)
         .overlay(
             Group {
                 if dropInsertionIndex == index {
