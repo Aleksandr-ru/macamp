@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import ImageIO
 import os
 import UniformTypeIdentifiers
 
@@ -224,6 +225,7 @@ final class TagEditorModel: ObservableObject {
 
     private let queue = DispatchQueue(label: "ru.aleksandr.macAmp.tag-editor", qos: .utility)
     private var generation = UUID()
+    var fileIdentity: UUID { generation }
     private var currentURL: URL?
     private var artworkChange: TagEditorArtworkChange = .unchanged
     private var originalFields = TagEditorFields()
@@ -1297,7 +1299,7 @@ private enum AudioTagWriter {
         var body = Data([0]) // ISO-8859-1 encoding for the empty description.
         body.append(contentsOf: Array(artworkMIMEType(for: data).utf8))
         body.append(0)
-        body.append(0) // Other picture type.
+        body.append(3) // Cover (front), matching Winamp's default album art type.
         body.append(0) // Empty description.
         body.append(contentsOf: data)
         return frameData(id: "APIC", body: body, version: version)
@@ -1308,6 +1310,9 @@ private enum AudioTagWriter {
         if data.count >= 8, data.prefix(8).elementsEqual([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return "image/png" }
         if data.count >= 6, data.prefix(6).elementsEqual([0x47, 0x49, 0x46, 0x38, 0x37, 0x61])
             || data.prefix(6).elementsEqual([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]) { return "image/gif" }
+        if data.count >= 4, data.prefix(4).elementsEqual([0x49, 0x49, 0x2A, 0x00])
+            || data.prefix(4).elementsEqual([0x4D, 0x4D, 0x00, 0x2A]) { return "image/tiff" }
+        if data.count >= 2, data[0] == 0x42, data[1] == 0x4D { return "image/bmp" }
         return "application/octet-stream"
     }
 
@@ -1638,6 +1643,80 @@ private enum AudioTagWriter {
     }
 }
 
+private enum TagEditorArtworkImporter {
+    static let maximumBytes = 64 * 1024 * 1024
+
+    struct ImageInfo {
+        let width: Int
+        let height: Int
+        let type: String
+    }
+
+    static func info(for data: Data) -> ImageInfo? {
+        guard data.count <= maximumBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return nil }
+        return ImageInfo(width: width, height: height, type: type as String)
+    }
+
+    static func prepare(_ data: Data, info: ImageInfo, cropToSquare: Bool) -> Data? {
+        let isPNG = info.type == UTType.png.identifier
+        let isJPEG = info.type == UTType.jpeg.identifier
+        let longestSide = max(info.width, info.height)
+        let croppedSide = min(info.width, info.height)
+        let needsCrop = cropToSquare && info.width != info.height
+        if (isPNG || isJPEG), longestSide <= 1280, !needsCrop { return data }
+
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        // Decode only the resolution needed for the final image, accounting
+        // for the portion discarded by a central square crop.
+        let scale = min(1, 1280.0 / Double(needsCrop ? croppedSide : longestSide))
+        let decodeSize = max(1, Int(ceil(Double(longestSide) * scale)))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: decodeSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard var image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        if needsCrop {
+            let side = min(image.width, image.height)
+            let rect = CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2, width: side, height: side)
+            guard let cropped = image.cropping(to: rect) else { return nil }
+            image = cropped
+        }
+        let outputScale = min(1, 1280.0 / Double(max(image.width, image.height)))
+        let width = max(1, Int((Double(image.width) * outputScale).rounded(.down)))
+        let height = max(1, Int((Double(image.height) * outputScale).rounded(.down)))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        if !isPNG {
+            // JPEG has no alpha channel; use a white background for transparent sources.
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(bounds)
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: bounds)
+        guard let outputImage = context.makeImage() else { return nil }
+        let result = NSMutableData()
+        let outputType = isPNG ? UTType.png.identifier : UTType.jpeg.identifier
+        guard let destination = CGImageDestinationCreateWithData(result, outputType as CFString, 1, nil) else { return nil }
+        let properties: [CFString: Any] = isPNG ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.8]
+        CGImageDestinationAddImage(destination, outputImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return result as Data
+    }
+}
+
 final class TagEditorPanelView: NSView {
     private let model: TagEditorModel
     private let onSave: (TagEditorFields) -> Void
@@ -1645,6 +1724,9 @@ final class TagEditorPanelView: NSView {
     private let onPrevious: () -> Void
     private let onNext: () -> Void
     private var observations = Set<AnyCancellable>()
+    private let artworkQueue = DispatchQueue(label: "ru.aleksandr.macAmp.artwork-import", qos: .userInitiated)
+    private var artworkImportToken: UUID?
+    private var isImportingArtwork: Bool { artworkImportToken != nil }
 
     private let fileLabel = NSTextField(labelWithString: "")
     private let trackField = NSTextField()
@@ -1713,6 +1795,7 @@ final class TagEditorPanelView: NSView {
         autoresizingMask = [.width, .height]
         artworkContent.onChoose = { [weak self] in self?.chooseArtwork() }
         artworkContent.onRemove = { [weak self] in self?.removeArtwork() }
+        artworkContent.onPaste = { [weak self] data in self?.importArtwork { data } }
         metadataContent.onMetadataTypeToggle = { [weak self] enabled in
             self?.performModelEdit { $0.setTagEnabled(enabled) }
         }
@@ -1778,6 +1861,7 @@ final class TagEditorPanelView: NSView {
 
         configureBox(metadataBox, title: "Metadata", content: metadataContent)
         configureBox(artworkBox, title: "Album art", content: artworkContent)
+        artworkBox.menu = artworkContent.menu
         configureBox(formatBox, title: "Format Info", content: formatScroll)
         addSubview(fileLabel)
         addSubview(metadataBox)
@@ -1908,7 +1992,7 @@ final class TagEditorPanelView: NSView {
 
     private func applyModel() {
         let fields = model.values.fields
-        let canEdit = model.values.canWrite && !model.isLoading && !model.isSaving
+        let canEdit = model.values.canWrite && !model.isLoading && !model.isSaving && !isImportingArtwork
         trackField.stringValue = fields.trackNumber
         titleField.stringValue = fields.title
         artistField.stringValue = fields.artist
@@ -1925,7 +2009,10 @@ final class TagEditorPanelView: NSView {
         encodedByField.stringValue = fields.encodedBy
         formatView.string = model.values.formatInfo
         fileLabel.stringValue = model.fileName
-        artworkContent.image = model.values.artworkData.flatMap { NSImage(data: $0) }
+        if artworkContent.imageData != model.values.artworkData {
+            artworkContent.imageData = model.values.artworkData
+            artworkContent.image = model.values.artworkData.flatMap { NSImage(data: $0) }
+        }
         artworkContent.isEditingEnabled = model.values.supportsArtworkEditing && canEdit
         metadataContent.setMetadataTypeName(
             model.values.metadataTypeName,
@@ -1945,16 +2032,20 @@ final class TagEditorPanelView: NSView {
         } else if model.isSaving {
             statusLabel.stringValue = "Writing metadata…"
             statusLabel.textColor = .secondaryLabelColor
+        } else if isImportingArtwork {
+            statusLabel.stringValue = "Processing artwork…"
+            statusLabel.textColor = .secondaryLabelColor
         } else {
             statusLabel.stringValue = model.values.supportMessage
             statusLabel.textColor = .secondaryLabelColor
         }
-        saveButton.isEnabled = model.values.canWrite && !model.isLoading && !model.isSaving
+        saveButton.isEnabled = canEdit
         cancelButton.isEnabled = !model.isSaving
         updateActionButtons()
     }
 
     @objc private func save(_ sender: Any?) {
+        guard !isImportingArtwork else { return }
         onSave(currentFields())
     }
 
@@ -1965,7 +2056,7 @@ final class TagEditorPanelView: NSView {
     }
 
     private func updateNavigationButtonState() {
-        let enabled = !model.isLoading && !model.isSaving
+        let enabled = !model.isLoading && !model.isSaving && !isImportingArtwork
         previousButton.isEnabled = hasPreviousFile && enabled
         nextButton.isEnabled = hasNextFile && enabled
     }
@@ -1979,7 +2070,7 @@ final class TagEditorPanelView: NSView {
     }
 
     private func navigateToAnotherFile(_ action: () -> Void) {
-        guard !model.isLoading, !model.isSaving else { return }
+        guard !model.isLoading, !model.isSaving, !isImportingArtwork else { return }
         guard model.hasUnsavedChanges(fields: currentFields()) else {
             action()
             return
@@ -2019,7 +2110,7 @@ final class TagEditorPanelView: NSView {
     }
 
     private func updateActionButtons() {
-        let isBusy = model.isLoading || model.isSaving
+        let isBusy = model.isLoading || model.isSaving || isImportingArtwork
         let canEdit = model.values.canWrite && !isBusy
         metadataContent.setActionAvailability(
             getFromFilename: canEdit && model.canGetFromFilename,
@@ -2038,23 +2129,88 @@ final class TagEditorPanelView: NSView {
 
     private func chooseArtwork() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.jpeg, .png, .gif, .tiff, .bmp]
+        panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let beganScope = url.startAccessingSecurityScopedResource()
-        let data = try? Data(contentsOf: url)
-        if beganScope { url.stopAccessingSecurityScopedResource() }
-        guard let data, data.count <= 64 * 1024 * 1024, NSImage(data: data) != nil else { return }
-        performModelEdit { $0.setArtwork(data) }
+        importArtwork {
+            let beganScope = url.startAccessingSecurityScopedResource()
+            defer { if beganScope { url.stopAccessingSecurityScopedResource() } }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            // Bound the read itself, rather than checking only after loading a large file.
+            return try? handle.read(upToCount: TagEditorArtworkImporter.maximumBytes + 1)
+        }
+    }
+
+    private func importArtwork(_ read: @escaping () -> Data?) {
+        guard model.values.supportsArtworkEditing, model.values.canWrite,
+              !model.isLoading, !model.isSaving, !isImportingArtwork else { return }
+        model.setFields(currentFields())
+        let token = UUID()
+        let fileIdentity = model.fileIdentity
+        artworkImportToken = token
+        applyModel()
+        artworkQueue.async { [weak self] in
+            let data = autoreleasepool { read() }
+            let info = data.flatMap { TagEditorArtworkImporter.info(for: $0) }
+            DispatchQueue.main.async {
+                guard let self, self.artworkImportToken == token else { return }
+                guard self.model.fileIdentity == fileIdentity, self.window?.isVisible == true else {
+                    self.finishArtworkImport(token, data: nil, reportError: false)
+                    return
+                }
+                guard let data, let info else {
+                    self.finishArtworkImport(token, data: nil)
+                    return
+                }
+                var cropToSquare = false
+                if info.width != info.height {
+                    let alert = NSAlert()
+                    alert.messageText = "Normalize the aspect ratio to 1:1?"
+                    alert.informativeText = "The image will be cropped at the edges, keeping the center."
+                    alert.addButton(withTitle: "Yes").keyEquivalent = "\r"
+                    alert.addButton(withTitle: "No")
+                    cropToSquare = alert.runModal() == .alertFirstButtonReturn
+                }
+                let shouldCrop = cropToSquare
+                self.artworkQueue.async { [weak self] in
+                    let result = autoreleasepool {
+                        TagEditorArtworkImporter.prepare(data, info: info, cropToSquare: shouldCrop)
+                    }
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        let stillEditing = self.model.fileIdentity == fileIdentity && self.window?.isVisible == true
+                        self.finishArtworkImport(token, data: stillEditing ? result : nil, reportError: stillEditing)
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishArtworkImport(_ token: UUID, data: Data?, reportError: Bool = true) {
+        guard artworkImportToken == token else { return }
+        artworkImportToken = nil
+        if let data {
+            performModelEdit { $0.setArtwork(data) }
+        } else if reportError {
+            let alert = NSAlert()
+            alert.messageText = "Could not load image"
+            alert.informativeText = "Choose a valid image no larger than 64 MiB."
+            alert.runModal()
+        }
+        applyModel()
     }
 
     private func removeArtwork() {
         performModelEdit { $0.removeArtwork() }
     }
 
-    @objc private func cancel(_ sender: Any?) { onCancel() }
+    @objc private func cancel(_ sender: Any?) {
+        artworkImportToken = nil
+        onCancel()
+    }
 
     private static let genres = [
         "Blues", "Classical", "Country", "Dance", "Disco", "Electronic", "Folk",
@@ -2064,13 +2220,15 @@ final class TagEditorPanelView: NSView {
     ]
 }
 
-private final class TagEditorArtworkContentView: NSView {
+private final class TagEditorArtworkContentView: NSView, NSMenuDelegate {
     private let imageView = NSImageView()
     private let chooseButton = NSButton(title: "Choose File…", target: nil, action: nil)
     private let removeButton = NSButton(title: "Remove Image", target: nil, action: nil)
 
     var onChoose: (() -> Void)?
     var onRemove: (() -> Void)?
+    var onPaste: ((Data) -> Void)?
+    var imageData: Data?
     var image: NSImage? {
         didSet {
             imageView.image = image
@@ -2102,6 +2260,15 @@ private final class TagEditorArtworkContentView: NSView {
         addSubview(imageView)
         addSubview(chooseButton)
         addSubview(removeButton)
+        let contextMenu = NSMenu()
+        contextMenu.delegate = self
+        contextMenu.autoenablesItems = false
+        let copyItem = contextMenu.addItem(withTitle: "Copy", action: #selector(copyArtwork(_:)), keyEquivalent: "")
+        copyItem.target = self
+        let pasteItem = contextMenu.addItem(withTitle: "Paste", action: #selector(pasteArtwork(_:)), keyEquivalent: "")
+        pasteItem.target = self
+        menu = contextMenu
+        imageView.menu = contextMenu
         updateButtonState()
     }
 
@@ -2120,6 +2287,38 @@ private final class TagEditorArtworkContentView: NSView {
     private func updateButtonState() {
         chooseButton.isEnabled = isEditingEnabled
         removeButton.isEnabled = isEditingEnabled && image != nil
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.items[0].isEnabled = image != nil
+        menu.items[1].isEnabled = isEditingEnabled && NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    @objc private func copyArtwork(_ sender: Any?) {
+        guard let image else { return }
+        NSPasteboard.general.clearContents()
+        if let data = imageData, let info = TagEditorArtworkImporter.info(for: data) {
+            NSPasteboard.general.setData(data, forType: NSPasteboard.PasteboardType(info.type))
+        } else {
+            NSPasteboard.general.writeObjects([image])
+        }
+    }
+
+    @objc private func pasteArtwork(_ sender: Any?) {
+        guard isEditingEnabled else { return }
+        let pasteboard = NSPasteboard.general
+        // Prefer encoded PNG/JPEG bytes so pasting does not convert them via TIFF.
+        let imageTypes = [UTType.png, .jpeg, .gif, .tiff, .bmp]
+        for imageType in imageTypes {
+            let type = NSPasteboard.PasteboardType(imageType.identifier)
+            if let data = pasteboard.data(forType: type) {
+                onPaste?(data)
+                return
+            }
+        }
+        if let image = NSImage(pasteboard: pasteboard), let data = image.tiffRepresentation {
+            onPaste?(data)
+        }
     }
 
     @objc private func choose(_ sender: Any?) { onChoose?() }
