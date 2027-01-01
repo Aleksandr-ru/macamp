@@ -281,7 +281,9 @@ final class InfoWindowModel: ObservableObject {
             return normalized
         }
         func firstText(id3Frame: String, commonKey: AVMetadataKey? = nil) -> String? {
-            text(id3(id3Frame)) ?? commonKey.flatMap { key in text(metadata.first { $0.commonKey == key }) }
+            text(id3(id3Frame))
+                ?? (id3Frame == "TYER" ? text(id3("TDRC")) : nil)
+                ?? commonKey.flatMap { key in text(metadata.first { $0.commonKey == key }) }
         }
         func tableText(id3Frame: String, commonKey: AVMetadataKey? = nil) -> String? {
             // Table cells are single metadata values. Some taggers leave CR/LF

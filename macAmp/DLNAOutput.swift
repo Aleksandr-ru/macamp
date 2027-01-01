@@ -22,6 +22,7 @@ struct DLNATrackMetadata {
     var artist: String?
     var album: String?
     var genre: String?
+    var year: String?
 
     func didl(fallbackTitle: String, fileFields: [(label: String, value: String)]) -> String {
         func value(_ override: String?, _ label: String) -> String? {
@@ -36,7 +37,28 @@ struct DLNATrackMetadata {
         }
         if let album = value(album, "Album:") { xml += "<upnp:album>\(xmlEscape(album))</upnp:album>" }
         if let genre = value(genre, "Genre:") { xml += "<upnp:genre>\(xmlEscape(genre))</upnp:genre>" }
+        if let date = value(year, "Year:").flatMap(Self.dlnaDate) {
+            xml += "<dc:date>\(date)</dc:date>"
+        }
         return xml
+    }
+
+    private static func dlnaDate(_ value: String) -> String? {
+        // Receivers expect a full date. Supply January/day 1 when the tag
+        // contains only a year/month; retain complete dates from TDRC.
+        let parts = String(value.prefix(10)).split(separator: "-", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count), parts[0].count == 4,
+              parts.dropFirst().allSatisfy({ $0.count == 2 }),
+              parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let year = Int(parts[0]), (1...9999).contains(year) else { return nil }
+        let month = parts.count > 1 ? Int(parts[1])! : 1
+        let day = parts.count > 2 ? Int(parts[2])! : 1
+        let calendar = Calendar(identifier: .gregorian)
+        let components = DateComponents(year: year, month: month, day: day)
+        guard let date = calendar.date(from: components) else { return nil }
+        let actual = calendar.dateComponents([.year, .month, .day], from: date)
+        guard actual.year == year, actual.month == month, actual.day == day else { return nil }
+        return String(format: "%04d-%02d-%02d", year, month, day)
     }
 }
 
@@ -462,6 +484,7 @@ final class DLNAPCMProcessor {
 final class DLNAFileSource {
     let url: URL
     let inputFormat: AVAudioFormat
+    let bitrateKbps: Int?
     let frames: Range<AVAudioFramePosition>
     let fullDuration: Double
     let positionOffset: Double
@@ -489,6 +512,20 @@ final class DLNAFileSource {
             let offset = Int64((startPosition * rate).rounded(.down))
             frames = (start + offset)..<end
             positionOffset = Double(offset) / rate
+            // This initializer runs off the main thread. Report the original
+            // file's bitrate, independently of the transcoded DLNA resource.
+            let asset = AVURLAsset(url: url)
+            let estimatedBitrate = asset.tracks(withMediaType: .audio).first?.estimatedDataRate ?? 0
+            if estimatedBitrate.isFinite, estimatedBitrate > 0 {
+                bitrateKbps = Int((estimatedBitrate / 1_000).rounded())
+            } else if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > 0 {
+                // Use the complete file duration even for CUE tracks and
+                // streams reopened at a nonzero seek position.
+                let fileDuration = Double(length) / rate
+                bitrateKbps = Int((Double(fileSize) * 8 / fileDuration / 1_000).rounded())
+            } else {
+                bitrateKbps = nil
+            }
             let metadata = InfoWindowModel.loadContent(for: url, metadataOnly: true, includeArtwork: true)
             metadataFields = metadata.fields
             artwork = Self.thumbnail(metadata.artworkData)
@@ -1334,7 +1371,7 @@ final class DLNAPlayback {
                 if source == nil {
                     try self.startRadio(url, proxy: proxy, session: session, format: format, processor: makeProcessor())
                 } else if let source {
-                    self.onEvent?(.format(source.inputFormat, nil))
+                    self.onEvent?(.format(source.inputFormat, source.bitrateKbps))
                 }
                 guard self.current === session else { return }
                 session.renderer = renderer
