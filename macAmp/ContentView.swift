@@ -604,13 +604,15 @@ extension ContentView {
 
         }
         .frame(width: 8, height: 43)
+        // Winamp's hit region extends two pixels beyond the sprite on the right.
+        .frame(width: 10, height: 43, alignment: .leading)
         .overlay(
             ClutterbarHitTarget(
                 onPressed: { pressedClutterbarButton = $0 },
                 onActivate: activateClutterbarButton(_:with:)
             )
         )
-        .position(x: 14, y: 43.5)
+        .position(x: 15, y: 43.5)
     }
 
     private func activateClutterbarButton(_ button: Int, with event: NSEvent) {
@@ -997,15 +999,23 @@ private final class ClutterbarHitTargetNSView: NSView {
 
     private func clutterbarPoint(for event: NSEvent) -> CGPoint {
         let point = convert(event.locationInWindow, from: nil)
-        return CGPoint(x: point.x, y: bounds.height - point.y)
+        guard bounds.width > 0, bounds.height > 0 else {
+            return CGPoint(x: -1, y: -1)
+        }
+        // Use skin pixels even if AppKit lays out the representable at a
+        // scaled size. Respect the view's coordinate orientation as well.
+        let x = (point.x - bounds.minX) * 10 / bounds.width
+        let y = (isFlipped ? point.y - bounds.minY : bounds.maxY - point.y)
+            * 43 / bounds.height
+        return CGPoint(x: floor(x), y: floor(y))
     }
 
     /// TITLEBAR.BMP is drawn at (10, 22). The original Winamp hit regions
-    /// are intentionally uneven: O is 8 px high, A/I/D are 7 px, and V is
-    /// 6 px. Keeping their source coordinates prevents adjacent buttons from
-    /// stealing clicks at the row boundaries.
+    /// include x: 11...19, even though the sprite ends at x: 17. The source
+    /// uses inclusive integer pixel ranges; quantizing above avoids gaps
+    /// between adjacent rows when the mouse has fractional coordinates.
     private func clutterbarButton(at point: CGPoint) -> Int? {
-        guard point.x >= 1, point.x <= 8 else { return nil }
+        guard point.x >= 1, point.x < 10 else { return nil }
         switch point.y {
         case 2...9: return 0
         case 10...17: return 1
